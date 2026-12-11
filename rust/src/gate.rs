@@ -20,9 +20,16 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The campus threshold is ~60/sec. Everything here sits far below it on
-/// purpose: bursting anywhere near the limit is what caused the suspension.
-pub const HARD_CEILING_PER_SEC: f64 = 2.0;
+/// Never more than this, whatever a config file asks for.
+///
+/// One per second is sixty a minute, which is the ceiling the lab asked for
+/// in as many words. The campus threshold is higher, but bursting anywhere
+/// near it is what got this machine suspended once, and the clamp is here so
+/// that a later edit to servers.json cannot quietly undo the promise.
+///
+/// Nothing in normal operation comes close: the shipped settings below allow
+/// 0.4/sec -- twenty-four a minute -- and the 2.5-second gap binds first.
+pub const HARD_CEILING_PER_SEC: f64 = 1.0;
 pub const DEFAULT_MIN_GAP: f64 = 2.5;
 pub const DEFAULT_WINDOW: f64 = 10.0;
 pub const DEFAULT_MAX_PER_WINDOW: usize = 5;
@@ -368,6 +375,32 @@ mod tests {
         assert!(g.min_gap >= 1.0 / HARD_CEILING_PER_SEC);
         assert!(g.rate_per_sec() <= HARD_CEILING_PER_SEC + 1e-9);
         assert!(g.rate_per_sec() * 20.0 <= 60.0, "must stay far under the campus limit");
+    }
+
+    #[test]
+    fn no_configuration_can_ask_for_sixty_a_minute() {
+        // The lab's instruction, as a test: never more than 60 SSH
+        // connections inside one minute. A config file is not trusted to
+        // honour it -- the clamp is.
+        for (gap, window, per) in [
+            (0.0, 1.0, 10_000),   // every limit removed
+            (0.001, 60.0, 5_000), // a plausible-looking typo
+            (-1.0, 0.0, 1),       // nonsense
+        ] {
+            let g = Gate::new(gap, window, per);
+            assert!(
+                g.rate_per_sec() * 60.0 <= 60.0 + 1e-9,
+                "gap={} window={} per={} allowed {}/min",
+                gap, window, per, g.rate_per_sec() * 60.0
+            );
+        }
+    }
+
+    #[test]
+    fn the_shipped_settings_sit_well_under_that() {
+        let g = Gate::new(DEFAULT_MIN_GAP, DEFAULT_WINDOW, DEFAULT_MAX_PER_WINDOW);
+        let per_min = g.rate_per_sec() * 60.0;
+        assert!(per_min <= 24.0 + 1e-9, "{}/min", per_min);
     }
 
     #[test]

@@ -1127,9 +1127,9 @@ def main():
         print("  sustained ceiling: %.2f conn/sec" % g.rate_per_sec())
         print("  hard ceiling     : %.2f conn/sec (not configurable higher)"
               % ratelimit.HARD_CEILING_PER_SEC)
-        print("  campus limit     : ~60 conn/sec")
-        print("  margin           : %.0fx below the campus limit"
-              % (60.0 / max(g.rate_per_sec(), 1e-9)))
+        print("  lab rule         : no more than 60 connections in any 1 minute")
+        print("  sustained        : %.0f/min  (%.1fx under the rule)"
+              % (g.rate_per_sec() * 60.0, 1.0 / max(g.rate_per_sec(), 1e-9)))
         print("recent history")
         print("  last 1s / 10s / 60s : %d / %d / %d"
               % (st["last_1s"], st["last_10s"], st["last_60s"]))

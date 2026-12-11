@@ -277,6 +277,26 @@ pub fn gpu_is_busy(g: &Gpu) -> bool {
     g.util.unwrap_or(0.0) >= 5.0 || g.mem_used.unwrap_or(0.0) > 512.0
 }
 
+/// Has the account's password aged out on the far side?
+///
+/// `/etc/login.defs` on the lab machines carries `PASS_MAX_DAYS 90`, and the
+/// monitoring account is key-only with a locked password -- so ninety days
+/// after it was created sshd accepts the key, PAM declares the password
+/// expired, and the session is refused before the stream ever starts. There is
+/// nothing to retry and nothing wrong with the network; a person with root has
+/// to run `chage -M -1`. hi15, hi22 and hi24 all fell off within the same
+/// second of a collector restart this way, each reporting "unreachable".
+///
+/// Deliberately NOT part of `needs_a_person`: parking the worker would stop it
+/// noticing the fix. Reconnecting every five minutes costs one *successful*
+/// publickey auth, which no fail2ban rule counts, so the host comes back on
+/// its own the moment the aging is cleared.
+pub fn password_expired(err: &str) -> bool {
+    err.contains("password has expired")
+        || err.contains("Password change required")
+        || err.contains("password expired")
+}
+
 /// Serialise the snapshot exactly as the dashboard expects.
 ///
 /// `public` drops everything that identifies the network or a person. Unlike a
@@ -479,12 +499,20 @@ fn write_server(w: &mut Writer, s: &Server, smp: &Sample, status: Status, public
         if public {
             // An SSH error string echoes the host and port back, so the public
             // payload gets a fixed phrase per status instead.
-            w.str(match status {
-                Status::Pending => "연결 중",
-                Status::Setup => "오픈 준비 중",
-                Status::Stale => "응답 지연",
-                Status::NoGpu => "no GPU reported",
-                _ => "unreachable",
+            w.str(if password_expired(&smp.error) {
+                // Its own phrase, not "unreachable". The host answers, the key
+                // is accepted, and then PAM refuses the session -- so everyone
+                // reading "unreachable" went looking at the network, which was
+                // fine. The phrase names neither host nor account.
+                "계정 비밀번호 만료"
+            } else {
+                match status {
+                    Status::Pending => "연결 중",
+                    Status::Setup => "오픈 준비 중",
+                    Status::Stale => "응답 지연",
+                    Status::NoGpu => "no GPU reported",
+                    _ => "unreachable",
+                }
             });
         } else {
             w.str(&smp.error);
@@ -806,6 +834,39 @@ mod tests {
         let out = write_snapshot(&cfg, &order, &m, false, Cadence::default());
         assert!(out.contains("10.0.0.1"));
         assert!(out.contains("refused"));
+    }
+
+    #[test]
+    fn an_expired_password_says_so_instead_of_unreachable() {
+        // The host answers and the key is accepted; only PAM refuses. Calling
+        // that "unreachable" sent everyone to check the network, which was
+        // fine, and three servers stayed down for a day. The phrase carries no
+        // host name and no account name, so it is safe to publish.
+        let cfg = cfg_with(vec![srv("hi22")]);
+        let mut m = BTreeMap::new();
+        let mut s = ok_sample();
+        s.status = Status::Down;
+        s.error = "Password change required but no TTY available.".into();
+        m.insert("hi22".to_string(), s);
+
+        let out = write_snapshot(&cfg, &cfg.listed(), &m, true, Cadence::default());
+        assert!(out.contains("계정 비밀번호 만료"), "{}", out);
+        assert!(!out.contains("unreachable"), "{}", out);
+        assert!(!out.contains("TTY"), "the raw ssh text must not be published");
+    }
+
+    #[test]
+    fn an_ordinary_outage_still_reads_unreachable() {
+        let cfg = cfg_with(vec![srv("hi14")]);
+        let mut m = BTreeMap::new();
+        let mut s = ok_sample();
+        s.status = Status::Down;
+        s.error = "ssh: connect to host hi14.snu.ac.kr port 22: Connection timed out".into();
+        m.insert("hi14".to_string(), s);
+
+        let out = write_snapshot(&cfg, &cfg.listed(), &m, true, Cadence::default());
+        assert!(out.contains("unreachable"), "{}", out);
+        assert!(!out.contains("hi14.snu.ac.kr"), "{}", out);
     }
 
     #[test]

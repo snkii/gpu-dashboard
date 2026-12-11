@@ -292,10 +292,11 @@ fn show_rate(cfg: &Config) {
         "  hard ceiling     : {:.2} conn/sec (not configurable higher)",
         gate::HARD_CEILING_PER_SEC
     );
-    println!("  campus limit     : ~60 conn/sec");
+    println!("  lab rule         : no more than 60 connections in any 1 minute");
     println!(
-        "  margin           : {:.0}x below the campus limit",
-        60.0 / g.rate_per_sec().max(1e-9)
+        "  sustained        : {:.0}/min  ({:.1}x under the rule)",
+        g.rate_per_sec() * 60.0,
+        1.0 / g.rate_per_sec().max(1e-9)
     );
     println!("recent history");
     println!(

@@ -760,8 +760,14 @@ function updateCard(c, s) {
   if (!up) {
     // "pending" means this host's turn in the round-robin has not come up
     // yet -- reporting it as down would be wrong.
+    // An expired account password gets its own line. The box answers, the key
+    // is accepted, and only PAM refuses -- so "응답 없음" in front of it would
+    // repeat the very mistake that left three servers filed under a network
+    // fault for a day.
     setText(c.err, pending ? "순서 대기 중 · 아직 수집 전"
-                           : "응답 없음 · " + (s.error || "unknown"));
+                 : s.error === "계정 비밀번호 만료"
+                   ? "계정 비밀번호 만료 · 서버 관리자 조치 필요"
+                   : "응답 없음 · " + (s.error || "unknown"));
     return;
   }
 

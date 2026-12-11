@@ -727,17 +727,33 @@ fn session(
     if let Some(e) = gpu_err {
         return Err(format!("nvidia-smi: {}", e));
     }
-    let msg = err
+    Err(ssh_complaint(&err, got_any))
+}
+
+/// Pick the line of ssh's stderr that says what went wrong.
+///
+/// The last line is the wrong answer. ssh signs off with "Connection to HOST
+/// closed." however the session ended, so that is what every failure looked
+/// like -- including the one that mattered, where the line two above it read
+/// "Password change required but no TTY available." and three servers spent a
+/// day filed under "unreachable".
+fn ssh_complaint(stderr: &str, got_any: bool) -> String {
+    stderr
         .lines()
         .rev()
         .find(|l| {
-            !l.trim().is_empty()
-                && !l.contains("Pseudo-terminal")
-                && !l.contains("PTY allocation request failed")
+            let t = l.trim();
+            !t.is_empty()
+                && !t.contains("Pseudo-terminal")
+                && !t.contains("PTY allocation request failed")
+                && !(t.starts_with("Connection to ") && t.ends_with("closed."))
+                // OpenSSH 10's post-quantum advisory -- four lines of it, and
+                // printed on connections that go on to work perfectly well.
+                && !t.starts_with("**")
         })
+        .map(str::trim)
         .unwrap_or(if got_any { "stream ended" } else { "no data" })
-        .to_string();
-    Err(msg)
+        .to_string()
 }
 
 /// Should this stream be torn down and started again?
@@ -991,6 +1007,64 @@ Mem:  515000 312000 1200
         ] {
             assert!(!needs_a_person(e), "{}", e);
         }
+    }
+
+    /// The stderr of a real hi22 session on 2026-12-11, in order.
+    const EXPIRED: &str = "\
+Pseudo-terminal will not be allocated because stdin is not a terminal.
+** WARNING: connection is not using a post-quantum key exchange algorithm.
+** This session may be vulnerable to \"store now, decrypt later\" attacks.
+** The server may need to be upgraded. See https://openssh.com/pq.html
+WARNING: Your password has expired.
+Password change required but no TTY available.
+Connection to hi22.snu.ac.kr closed.
+";
+
+    #[test]
+    fn the_reason_beats_sshs_sign_off() {
+        assert_eq!(
+            ssh_complaint(EXPIRED, false),
+            "Password change required but no TTY available."
+        );
+    }
+
+    #[test]
+    fn an_expired_password_is_recognised_as_such() {
+        assert!(crate::model::password_expired(&ssh_complaint(EXPIRED, false)));
+        assert!(!crate::model::password_expired(
+            "ssh: connect to host hi14.snu.ac.kr port 22: Connection timed out"
+        ));
+    }
+
+    #[test]
+    fn an_expired_password_is_retried_rather_than_parked() {
+        // The key is accepted, so the attempt is a *successful* publickey auth
+        // -- nothing fail2ban counts. Parking it would mean the host stayed
+        // dark after someone with root finally ran `chage -M -1`.
+        assert!(!needs_a_person(&ssh_complaint(EXPIRED, false)));
+    }
+
+    #[test]
+    fn a_session_that_only_ever_signed_off_still_says_something() {
+        // Nothing but the epilogue: fall through to the generic reason rather
+        // than to an empty string.
+        assert_eq!(
+            ssh_complaint("Connection to hi22.snu.ac.kr closed.\n", true),
+            "stream ended"
+        );
+        assert_eq!(ssh_complaint("", false), "no data");
+    }
+
+    #[test]
+    fn the_post_quantum_advisory_is_not_a_failure() {
+        // It is printed on healthy connections too, so it must never become
+        // the reason a server is shown as down.
+        let s = "** WARNING: connection is not using a post-quantum key exchange algorithm.\n\
+                 ssh: connect to host hi14.snu.ac.kr port 22: Connection timed out\n";
+        assert_eq!(
+            ssh_complaint(s, false),
+            "ssh: connect to host hi14.snu.ac.kr port 22: Connection timed out"
+        );
     }
 
     #[test]

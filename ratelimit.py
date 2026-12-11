@@ -37,9 +37,12 @@ else:
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".hilgpu")
 GATE_FILE = os.path.join(STATE_DIR, "ssh-gate.json")
 
-# The campus threshold is ~60/sec. Everything here is deliberately far below
-# it: bursting anywhere near the limit is what got this machine suspended.
-HARD_CEILING_PER_SEC = 2.0     # never allow a config looser than this
+# Never more than this, whatever a config file asks for. One per second is
+# sixty a minute, the ceiling the lab asked for in as many words; the campus
+# threshold is higher, but bursting anywhere near it is what got this machine
+# suspended once. Nothing in normal operation comes close -- the defaults
+# below allow 0.4/sec, and the 2.5-second gap binds first.
+HARD_CEILING_PER_SEC = 1.0     # never allow a config looser than this
 DEFAULT_MIN_GAP = 2.5          # seconds between connections
 DEFAULT_WINDOW = 10.0          # sliding window length
 DEFAULT_MAX_PER_WINDOW = 5     # -> 0.5/sec sustained
