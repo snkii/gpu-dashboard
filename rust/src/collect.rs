@@ -499,6 +499,12 @@ fn worker(
     name: String,
 ) {
     let mut fails = 0u32;
+    // The reason the last attempt failed, kept across the backoff sleep. The
+    // sleep used to overwrite it with "reconnecting in 300s", which is where
+    // every published snapshot was taken from -- so the one thing worth
+    // knowing lived on the sample for a fraction of a second and the page
+    // always read "unreachable".
+    let mut why = String::new();
     while !stop.load(Ordering::SeqCst) {
         let srv = match cfg.servers.iter().find(|s| s.name == name) {
             Some(s) => s.clone(),
@@ -522,6 +528,7 @@ fn worker(
                 // out, or had its key rejected.
                 eprintln!("{}   {}: {}", crate::stamp(), name, e);
                 set_state(&shared, &name, Status::Down, &e);
+                why = e.clone();
                 if needs_a_person(&e) {
                     eprintln!(
                         "{}   {}: not retrying until {} changes (re-provision the host)",
@@ -550,7 +557,11 @@ fn worker(
             &shared,
             &name,
             Status::Down,
-            &format!("reconnecting in {}s", delay),
+            &if why.is_empty() {
+                format!("reconnecting in {}s", delay)
+            } else {
+                format!("{} \u{2014} reconnecting in {}s", why, delay)
+            },
         );
         for _ in 0..delay {
             if stop.load(Ordering::SeqCst) {

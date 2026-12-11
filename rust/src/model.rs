@@ -856,6 +856,23 @@ mod tests {
     }
 
     #[test]
+    fn the_reason_survives_the_backoff_text() {
+        // What a snapshot actually catches is the waiting worker, whose error
+        // reads "<reason> — reconnecting in 300s". Matching only a bare reason
+        // meant the page read "unreachable" for every host that had got as far
+        // as its first retry, which is all of them.
+        for e in [
+            "Password change required but no TTY available. — reconnecting in 300s",
+            "WARNING: Your password has expired. — reconnecting in 40s",
+        ] {
+            assert!(password_expired(e), "{}", e);
+        }
+        assert!(!password_expired(
+            "ssh: connect to host hi14 port 22: Connection timed out — reconnecting in 300s"
+        ));
+    }
+
+    #[test]
     fn an_ordinary_outage_still_reads_unreachable() {
         let cfg = cfg_with(vec![srv("hi14")]);
         let mut m = BTreeMap::new();
