@@ -78,6 +78,17 @@
   }
   .wrap { max-width: 1560px; margin: 0 auto; padding: 12px 12px 32px; }
 
+  /* Snow. #snow is the air: fixed, in front of everything, never clickable.
+     #drift holds what has settled, one canvas per card in document space, and
+     sits under the sticky header (z 20) so it scrolls away behind it. See
+     snowEngine(). */
+  #snow { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 30;
+          pointer-events: none; contain: strict; }
+  #drift { position: absolute; top: 0; left: 0; width: 0; height: 0; z-index: 10;
+           pointer-events: none; }
+  #drift canvas { position: absolute; top: 0; left: 0; }
+  #flake[aria-pressed="false"] { opacity: .45; }
+
   header {
     position: sticky; top: 0; z-index: 20; margin: -12px -12px 12px;
     padding: 11px 12px 0; background: var(--bg0);
@@ -406,6 +417,14 @@
   .lgi { display: flex; align-items: center; gap: 4px; }
   .lgs { width: 12px; height: 12px; border-radius: 3px; display: inline-block; flex: none; }
 
+  /* Deep snow needs somewhere to be. While it is on, the cards stand far
+     enough apart that a full drift does not bury the card above. */
+  .snowing header { margin-bottom: 30px; }
+  .snowing .gcol, .snowing .rooms, .snowing .sgridr { row-gap: 26px; }
+  .snowing .rack { row-gap: 11px; padding-top: 13px; }
+  .snowing .cubar, .snowing #st-metric, .snowing .shead { margin-bottom: 28px; }
+  .snowing .room { scroll-margin-top: calc(var(--hh, 200px) + 30px); }
+
   .hide { display: none !important; }
   .empty { text-align: center; padding: 44px 20px; color: var(--fg4); }
   .spin { width: 20px; height: 20px; margin: 0 auto 11px; border-radius: 50%;
@@ -416,11 +435,15 @@
 </style>
 </head>
 <body>
+<canvas id="snow" class="hide" aria-hidden="true"></canvas>
+<div id="drift" class="hide" aria-hidden="true"></div>
 <div class="wrap">
   <header>
     <div class="hrow">
       <h1>HIL GPU <span id="hcount"></span></h1>
       <div class="meta"><span class="dot" id="dot"></span><span id="hts">연결 중…</span></div>
+      <button class="tgl" id="flake" type="button" aria-pressed="false"
+              title="눈: 한가한 서버일수록 많이 쌓입니다. 커서로 쓸어낼 수 있어요" aria-label="눈 효과 켜기/끄기">❄&#xFE0E;</button>
       <button class="tgl" id="theme" type="button" title="테마 전환"
               aria-label="밝은/어두운 테마 전환"></button>
     </div>
@@ -1312,7 +1335,7 @@ function render() {
     updateRooms(byName);
     drawRoomSparks(byName);
   }
-
+  snowLayout();
 }
 
 /* ---------------- written summary ----------------
@@ -1453,11 +1476,664 @@ function setTheme(t, persist) {
   btn.setAttribute("aria-pressed", String(dark));
   var meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", dark ? "#282828" : "#fbf1c7");
+  if (SNOW) SNOW.send({ t: "skin", name: dark ? "dark" : "light" });
   if (persist) { try { localStorage.setItem("hilgpu.theme", dark ? "dark" : "light"); } catch (e) {} }
 }
 $("theme").addEventListener("click", function () {
   setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
 });
+
+/* ---------------- snow ----------------
+   Snow that settles on the cards, and melts at the rate the hardware under it
+   is drawing power. An idle server collects a full ledge of it; one running
+   flat out stays bare. So it is decoration that agrees with the page rather
+   than decoration laid over it.
+
+   Two layers, because they have to move differently:
+     #snow   one fixed WebGL canvas, everything in the air.
+     #drift  one small canvas per card, positioned in document space. These
+             scroll natively with the page, so settled snow cannot lag behind
+             the card it is lying on.
+   Every canvas is handed to a worker, which owns the simulation and the
+   drawing. The page repaints on each poll and types the briefing on a 22 ms
+   interval; snow sharing that thread would hitch every time. */
+
+/* The engine. One self-contained function on purpose: its source is what the
+   worker is built from, and the same function runs inline in a browser without
+   OffscreenCanvas. It must not refer to anything outside itself. */
+function snowEngine(sky, opt) {
+  var W = 1, H = 1, scroll = 0, running = false, raf = 0, last = 0, clock = 40;
+  var flakes = [], grains = [], caps = new Map(), order = [], live = [], turn = 0, skin;
+
+  /* Warm whites, off the same palette as the page: a pure or blue white reads
+     as pasted on. Against the light theme the flakes go grey, as they do
+     against a bright sky; white on cream shows only its outline. */
+  var SKINS = {
+    dark:  { air: [1, .975, .91], a: .9, top: "#fdfaf1", low: "#c3bcad",
+             glow: "rgba(255,255,255,.5)", rim: "rgba(255,255,255,.6)",
+             under: "rgba(0,0,0,.45)" },
+    light: { air: [.65, .66, .65], a: .7, top: "#ffffff", low: "#d3d5d0",
+             glow: "rgba(255,255,255,.8)", rim: "rgba(124,111,100,.42)",
+             under: "rgba(60,56,54,.28)" }
+  };
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+
+  /* ---- GPU: every particle in one instanced draw ----
+     Each is a quad stretched along its velocity and shaded as a soft capsule,
+     which is motion blur with a 10 ms shutter. Seven floats apiece. */
+  var MAX = 6000, F = 7, buf = new Float32Array(MAX * F), count = 0, gl, uRes, uCol;
+  var VS = "#version 300 es\n" +
+    "layout(location=0) in vec2 q; layout(location=1) in vec4 a; layout(location=2) in vec3 b;" +
+    "uniform vec2 res; out vec2 p; flat out vec4 k;" +
+    "void main(){ float s=length(b.xy); vec2 d=s>1.?b.xy/s:vec2(0.,1.);" +
+    "float l=min(s*.005,14.), R=a.z+.6;" +
+    "p=vec2(q.x*R,q.y*(R+l)); k=vec4(l,R,b.z,a.w*pow(R/(R+l),.7));" +
+    "vec2 w=a.xy+d*p.y+vec2(-d.y,d.x)*p.x;" +
+    "gl_Position=vec4(w.x/res.x*2.-1.,1.-w.y/res.y*2.,0.,1.); }";
+  var FS = "#version 300 es\nprecision highp float;" +
+    "in vec2 p; flat in vec4 k; uniform vec3 col; out vec4 o;" +
+    "void main(){ float d=length(vec2(p.x,max(abs(p.y)-k.x,0.)))/k.y;" +
+    "float v=(1.-smoothstep(k.z,1.,d))*k.w; o=vec4(col*v,v); }";
+
+  function glInit() {
+    gl = sky.getContext("webgl2", { alpha: true, premultipliedAlpha: true, depth: false,
+      antialias: false, powerPreference: "high-performance" });
+    var pr = gl.createProgram();
+    [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]].forEach(function (s) {
+      var sh = gl.createShader(s[0]);
+      gl.shaderSource(sh, s[1]); gl.compileShader(sh); gl.attachShader(pr, sh);
+    });
+    gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS) && !gl.isContextLost()) {
+      throw new Error(gl.getProgramInfoLog(pr));
+    }
+    gl.useProgram(pr);
+    uRes = gl.getUniformLocation(pr, "res");
+    uCol = gl.getUniformLocation(pr, "col");
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, buf.byteLength, gl.DYNAMIC_DRAW);
+    [[1, 4, 0], [2, 3, 16]].forEach(function (v) {
+      gl.enableVertexAttribArray(v[0]);
+      gl.vertexAttribPointer(v[0], v[1], gl.FLOAT, false, F * 4, v[2]);
+      gl.vertexAttribDivisor(v[0], 1);
+    });
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  }
+  // A wall display runs for weeks, long enough to meet a driver reset.
+  sky.addEventListener("webglcontextlost", function (e) { e.preventDefault(); });
+  sky.addEventListener("webglcontextrestored", glInit);
+
+  function put(p, alpha) {
+    if (count >= MAX) return;
+    var o = count++ * F;
+    buf[o] = p.x; buf[o + 1] = p.y; buf[o + 2] = p.r; buf[o + 3] = alpha;
+    buf[o + 4] = p.vx; buf[o + 5] = p.vy; buf[o + 6] = p.hard;
+  }
+  function draw() {
+    gl.viewport(0, 0, sky.width, sky.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform2f(uRes, W, H);
+    gl.uniform3fv(uCol, skin.air);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf, 0, count * F);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+  }
+
+  /* ---- air: incompressible flow on a coarse grid ----
+     Semi-Lagrangian advection, then a pressure solve that takes the divergence
+     back out. The pointer drags it along and hot servers push it upwards, so
+     what the flakes do near either is a consequence and not an animation. */
+  var G = 26, nx = 3, ny = 3, U, V, U2, V2, P, D;
+  function grid() {
+    nx = Math.ceil(W / G) + 3; ny = Math.ceil(H / G) + 3;
+    U = new Float32Array(nx * ny); V = U.slice(); U2 = U.slice(); V2 = U.slice();
+    P = U.slice(); D = U.slice();
+  }
+  function sample(A, gx, gy) {
+    gx = clamp(gx, 0, nx - 1.001); gy = clamp(gy, 0, ny - 1.001);
+    var i = gx | 0, j = gy | 0, a = gx - i, b = gy - j, q = j * nx + i;
+    return (A[q] * (1 - a) + A[q + 1] * a) * (1 - b)
+         + (A[q + nx] * (1 - a) + A[q + nx + 1] * a) * b;
+  }
+  function stir(x0, y0, x1, y1, vx, vy) {
+    var n = Math.min(24, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / G) + 1), R = 2.2;
+    for (var s = 1; s <= n; s++) {
+      var cx = (x0 + (x1 - x0) * s / n) / G + 1, cy = (y0 + (y1 - y0) * s / n) / G + 1;
+      for (var j = Math.max(1, Math.floor(cy - 4)); j < Math.min(ny - 1, cy + 5); j++) {
+        for (var i = Math.max(1, Math.floor(cx - 4)); i < Math.min(nx - 1, cx + 5); i++) {
+          var w = Math.exp(-((i - cx) * (i - cx) + (j - cy) * (j - cy)) / R) * .6, q = j * nx + i;
+          U[q] += (vx * .55 - U[q]) * w; V[q] += (vy * .55 - V[q]) * w;
+        }
+      }
+    }
+  }
+  function flow(dt) {
+    var i, j, q, k, damp = Math.exp(-dt * 1.1);
+    live.forEach(function (c) {                     // warm air off a busy machine
+      var gy = Math.round((c.y - scroll - 14) / G) + 1;
+      if (c.heat < .3 || gy < 1 || gy > ny - 2) return;
+      for (i = Math.max(1, Math.ceil(c.x / G) + 1); i < Math.min(nx - 1, (c.x + c.w) / G); i++) {
+        V[gy * nx + i] -= c.heat * c.heat * 95 * dt * (1 + .6 * Math.sin(i * 1.7 + clock * 1.3));
+      }
+    });
+    for (j = 1; j < ny - 1; j++) for (i = 1; i < nx - 1; i++) {
+      q = j * nx + i;
+      var bx = i - dt * U[q] / G, by = j - dt * V[q] / G;
+      U2[q] = sample(U, bx, by) * damp; V2[q] = sample(V, bx, by) * damp;
+    }
+    k = U; U = U2; U2 = k; k = V; V = V2; V2 = k;
+    for (j = 1; j < ny - 1; j++) for (i = 1; i < nx - 1; i++) {
+      q = j * nx + i;
+      D[q] = (U[q + 1] - U[q - 1] + V[q + nx] - V[q - nx]) * .5;
+    }
+    for (k = 0; k < 14; k++) for (j = 1; j < ny - 1; j++) for (i = 1; i < nx - 1; i++) {
+      q = j * nx + i;
+      P[q] += ((P[q - 1] + P[q + 1] + P[q - nx] + P[q + nx] - D[q]) * .25 - P[q]) * 1.6;
+    }
+    for (j = 1; j < ny - 1; j++) for (i = 1; i < nx - 1; i++) {
+      q = j * nx + i;
+      U[q] -= (P[q + 1] - P[q - 1]) * .5; V[q] -= (P[q + nx] - P[q - nx]) * .5;
+    }
+  }
+
+  /* Velocity of the air at a point: the grid, a wind that never visibly loops,
+     and eddies too small for the grid, taken from a stream function so that
+     they are divergence-free as well. */
+  var ax = 0, ay = 0, wind = 0;
+  function airAt(x, y, t) {
+    var gx = x / G + 1, gy = y / G + 1;
+    var a = x * .013 + t * .31, b = y * .011 - t * .23, c = x * .031 - t * .7, d = y * .027 + t * .5;
+    ax = sample(U, gx, gy) + wind - 11 * Math.sin(a) * Math.sin(b) - 6 * Math.sin(c) * Math.sin(d);
+    ay = sample(V, gx, gy) - 13 * Math.cos(a) * Math.cos(b) - 7 * Math.cos(c) * Math.cos(d);
+  }
+  /* Drag towards the air's velocity plus the particle's own terminal speed.
+     Exact for constant air over the step, so it cannot blow up. */
+  function drift(p, dt, t) {
+    airAt(p.x, p.y, t);
+    var k = 1 - Math.exp(-dt / p.tau);
+    p.vx += (ax - p.vx) * k;
+    p.vy += (ay + p.fall - p.vy) * k;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+
+  /* ---- falling flakes ---- */
+  function spawn(f, y) {
+    var z = Math.pow(Math.random(), 1.7), near = z > .94;      // mostly distant
+    f.z = z; f.x = Math.random() * W; f.y = y;
+    f.r = near ? rnd(5, 9) : .7 + z * 2;
+    f.hard = near ? 0 : .25 + z * .3;               // out of focus up close
+    f.a = near ? .2 : .42 + z * .55;
+    f.fall = 26 + z * 62 + rnd(0, 10);
+    f.tau = .12 + z * .25;
+    f.w = rnd(1.2, 3); f.p = rnd(0, 6.283); f.dim = 1;
+    f.vx = 0; f.vy = f.fall;
+    return f;
+  }
+  function populate() {
+    var want = clamp(Math.round(W * H / 4200), 70, 700);
+    flakes.length = Math.min(flakes.length, want);
+    while (flakes.length < want) flakes.push(spawn({}, Math.random() * H));
+  }
+
+  /* ---- settled snow: a height per column ---- */
+  var COL = 2, PAD = 3, FOOT = 10;
+
+  /* How deep the snow wants to be at column i: full on a cold machine, nothing
+     on a hot one, uneven the way real snow is, and thinning over the rounded
+     corners it would slide off. */
+  function shape(c) {
+    c.goal = new Float32Array(c.n); c.edge = new Float32Array(c.n);
+    c.lip = new Float32Array(c.n); c.slip = new Uint8Array(c.n);
+    for (var i = 0; i < c.n; i++) {
+      var x = i * COL, d = Math.min(x, c.w - x), k = clamp(d / c.taper, 0, 1), u = x + c.seed;
+      c.goal[i] = (.84 + .13 * Math.sin(u * .019) + .09 * Math.sin(u * .047 + 1.3)
+                  + .03 * Math.sin(u * .113 + 4)) * k * (2 - k);
+      var q = clamp(c.r - d, 0, c.r);
+      c.edge[i] = c.r - Math.sqrt(c.r * c.r - q * q);
+      c.lip[i] = .55 + .28 * Math.sin(u * .061 + 2) + .17 * Math.sin(u * .149);
+    }
+  }
+
+  function fit(c, m) {
+    var n = Math.max(8, Math.round(m.w / COL) + 1), old = c.h;
+    c.x = m.x; c.y = m.y; c.vis = m.vis; c.heat = m.heat; c.bh = m.h;
+    if (c.w === m.w && c.n === n && c.dpr === m.dpr) return;
+    c.w = m.w; c.n = n; c.r = m.r; c.max = m.max; c.head = m.head; c.dpr = m.dpr;
+    c.taper = m.max * 2;
+    c.h = new Float32Array(n);
+    shape(c);
+    for (var i = 0; i < n; i++) {
+      // It has been snowing for a while before anyone opened the page.
+      c.h[i] = old ? old[Math.round(i * (old.length - 1) / (n - 1))]
+                   : c.goal[i] * c.max * (1 - c.heat) * .55;
+    }
+    c.cv.width = Math.ceil((c.w + PAD * 2) * c.dpr);
+    c.cv.height = Math.ceil((c.head + FOOT) * c.dpr);
+    paint(c);
+  }
+
+  /* Loose snow in flight. It carries the area it was made from, and gives it
+     back to whatever it lands on. */
+  function toss(x, y, area, vx, vy) {
+    var all = area;
+    while (area > .3 && grains.length < 4500) {
+      // Mostly fine powder, now and then a clump.
+      var z = Math.pow(Math.random(), 2.6), r = .55 + z * 1.9, m = Math.min(area, r * r * 5);
+      area -= m;
+      grains.push({ x: x + rnd(-2, 2), y: y + rnd(-3, 0), r: r, hard: .3 + z * .4, m: m,
+                    vx: vx * rnd(.25, 1.15) + rnd(-30, 30), vy: vy * rnd(.3, 1.25) + rnd(-30, 8),
+                    fall: 70 + r * 105, tau: .1 + r * .16, t: 0, end: 7, hop: 0, a: .6 + z * .4 });
+    }
+    // The finest of it hangs in the air as mist. It weighs nothing.
+    if (Math.random() < all * .02 && Math.abs(vx) + Math.abs(vy) > 70 && grains.length < 4500) {
+      grains.push({ x: x, y: y - 2, r: rnd(5, 11), hard: 0, m: 0, vx: vx * rnd(.2, .7),
+                    vy: vy * rnd(.2, .7), fall: 12, tau: .09, t: 0, end: rnd(.7, 1.6), hop: 0,
+                    a: rnd(.07, .15) });
+    }
+  }
+
+  function settle(c, dt) {
+    var h = c.h, n = c.n, cap = c.max * (1 - c.heat), lim = c.max * 1.25, i, d, p;
+    // Falling snow builds over a minute or so; heat takes it away faster.
+    var up = 1 - Math.exp(-dt / 28), down = 1 - Math.exp(-dt / 20);
+    for (i = 0; i < n; i++) {
+      d = c.goal[i] * cap - h[i];
+      h[i] += d * (d > 0 ? up : down);
+    }
+    /* Snow is cohesive: it stands steeper than it flows. A face holds until it
+       passes the static angle, then runs until it is under the dynamic one. */
+    var k = Math.min(.24, dt * 11), moved = false;
+    for (p = 0; p < 3; p++) for (i = 0; i < n - 1; i++) {
+      d = h[i] - h[i + 1];
+      var a = Math.abs(d);
+      if (a > 3.6) c.slip[i] = 1; else if (a < 1.3) c.slip[i] = 0;
+      if (!c.slip[i]) continue;
+      d = (d > 0 ? a - 1.2 : 1.2 - a) * k;
+      h[i] -= d; h[i + 1] += d; moved = true;
+    }
+    if (moved) c.stir = Math.max(c.stir, clock - 1);
+    // What piles past the ledge, or runs off its end, falls.
+    for (i = 0; i < n; i++) {
+      var most = i < 3 || i > n - 4 ? 3 : lim;
+      if (h[i] <= most) continue;
+      d = (h[i] - most) * Math.min(1, dt * 14);
+      h[i] -= d;
+      c.spill = (c.spill || 0) + d * COL;
+      if (c.spill > 5) {
+        toss(c.x + i * COL, c.y - scroll + c.edge[i] - h[i], c.spill,
+             i < 3 ? -45 : i > n - 4 ? 45 : rnd(-30, 30), 0);
+        c.spill = 0;
+      }
+    }
+  }
+
+  /* Add area to the surface around a point, over a small mound. */
+  function heap(c, x, area, half) {
+    var at = (x - c.x) / COL, lo = Math.ceil(at - half), hi = Math.floor(at + half), sum = 0, i;
+    for (i = lo; i <= hi; i++) sum += half + 1 - Math.abs(i - at);
+    for (i = lo; i <= hi; i++) {
+      var add = area / COL * (half + 1 - Math.abs(i - at)) / sum;
+      if (i >= 0 && i < c.n) c.h[i] += add;
+      else toss(c.x + i * COL, c.y - scroll, add * COL, i < 0 ? -60 : 60, 0);
+    }
+  }
+
+  /* The pointer went from (x0,y0) to (x1,y1) as a solid disc. Moving slowly it
+     mostly ploughs snow ahead of it; moving fast it mostly throws it. */
+  function sweep(c, m, vx, vy) {
+    var dx = m.x1 - m.x0, dy = m.y1 - m.y0, len = dx * dx + dy * dy;
+    var R = 8 + c.max * .4, top = c.y - scroll, h = c.h, i, x, y, k, all = 0;
+    if (Math.max(m.x0, m.x1) < c.x - R || Math.min(m.x0, m.x1) > c.x + c.w + R
+        || Math.max(m.y0, m.y1) < top - R - c.max
+        || Math.min(m.y0, m.y1) > top + R + c.r) return;
+    var fast = clamp(Math.hypot(vx, vy) / 900, 0, 1), plough = .7 - .45 * fast;
+    for (i = 0; i < c.n; i++) {
+      if (h[i] < .1) continue;
+      x = c.x + i * COL; y = top + c.edge[i] - h[i] / 2;
+      k = len ? clamp(((x - m.x0) * dx + (y - m.y0) * dy) / len, 0, 1) : 0;
+      k = Math.hypot(x - m.x0 - dx * k, y - m.y0 - dy * k) / R;
+      if (k >= 1) continue;
+      var took = h[i] * Math.min(1, (1 - k * k) * 1.4), up = h[i];
+      h[i] -= took;
+      all += took * COL * plough;
+      toss(x, top + c.edge[i] - rnd(0, up), took * COL * (1 - plough),
+           clamp(vx * .5, -520, 520), clamp(vy * .4, -260, 120) - 40 - Math.abs(vx) * .14);
+    }
+    if (!all) return;
+    c.stir = clock;
+    if (Math.abs(dx) > Math.abs(dy) * .3) heap(c, m.x1 + (dx < 0 ? -1 : 1) * R, all, 5);
+    else { heap(c, m.x1 - R, all / 2, 4); heap(c, m.x1 + R, all / 2, 4); }
+  }
+
+  function paint(c) {
+    var g = c.g, h = c.h, n = c.n, i, x, y, px, py;
+    g.setTransform(c.dpr, 0, 0, c.dpr, 0, 0);
+    g.clearRect(0, 0, c.w + PAD * 2, c.head + FOOT);
+    g.translate(PAD, c.head);
+    var top = new Path2D();
+    for (i = 0; i < n; i++) {
+      x = i * COL;
+      // Lightly smoothed for drawing only; the simulation keeps its corners.
+      y = c.edge[i] - (i && i < n - 1 ? (h[i - 1] + 2 * h[i] + h[i + 1]) / 4 : h[i]);
+      if (i === 0) top.moveTo(x, y);
+      else top.quadraticCurveTo(px, py, (px + x) / 2, (py + y) / 2);
+      px = x; py = y;
+    }
+    top.lineTo(px, py);
+    var body = new Path2D(top);
+    // The underside laps a little over the card's edge, so it lies ON the card.
+    for (i = n - 1; i >= 0; i--) {
+      body.lineTo(i * COL, c.edge[i] + Math.min(h[i] * .75, c.max * .5, 7) * c.lip[i]);
+    }
+    body.closePath();
+    var gr = g.createLinearGradient(0, -c.max, 0, 7);
+    gr.addColorStop(0, skin.top); gr.addColorStop(1, skin.low);
+    g.fillStyle = gr;
+    g.shadowColor = skin.under;               // its shadow on the card below
+    g.shadowBlur = 3 * c.dpr; g.shadowOffsetY = 1.2 * c.dpr;
+    g.fill(body);
+    g.shadowColor = "transparent";
+    // Light scattering in the top few pixels.
+    g.globalCompositeOperation = "source-atop";
+    g.strokeStyle = skin.glow; g.lineWidth = 6; g.stroke(top);
+    g.lineWidth = 2.5; g.stroke(top);
+    g.globalCompositeOperation = "source-over";
+    g.globalAlpha = Math.min(1, 1.4 * (1 - c.heat));
+    g.strokeStyle = skin.rim; g.lineWidth = .7; g.stroke(top);
+    g.globalAlpha = 1;
+  }
+
+  /* ---- loop ---- */
+  function tick(dt) {
+    clock += dt;
+    var t = clock, i, j, f, c, y0, over, at, surf;
+    wind = 10 * Math.sin(t * .11) + 7 * Math.sin(t * .27 + 1.7) + 4 * Math.sin(t * .71 + 4.2);
+    for (i = 0; i < live.length; i++) settle(live[i], dt);
+    flow(dt);
+
+    for (i = 0; i < flakes.length; i++) {
+      f = flakes[i]; y0 = f.y;
+      drift(f, dt, t);
+      f.x += Math.cos(t * f.w + f.p) * (5 + f.z * 9) * dt;       // flutter
+      if (f.x < -12) f.x += W + 24; else if (f.x > W + 12) f.x -= W + 24;
+      over = false;
+      for (j = 0; j < live.length; j++) {
+        c = live[j];
+        if (f.x < c.x || f.x > c.x + c.w) continue;
+        at = c.y - scroll; surf = at - c.h[Math.round((f.x - c.x) / COL)];
+        if (y0 < surf && f.y >= surf && f.hard && Math.random() < .5) {
+          heap(c, f.x, f.r * f.r * 2 * (1 - c.heat), 4);
+          f.y = H + 99;
+          break;
+        }
+        if (f.y > at && f.y < at + c.bh) over = true;
+      }
+      if (f.y > H + 12 || f.y < -60) { spawn(f, -10); continue; }
+      // Fade in front of a card, so the figures stay the brightest thing there.
+      f.dim += ((over ? .5 : 1) - f.dim) * Math.min(1, dt * 3);
+    }
+
+    for (i = grains.length - 1; i >= 0; i--) {
+      f = grains[i]; y0 = f.y; f.t += dt;
+      drift(f, dt, t);
+      var gone = f.y > H + 10 || f.t > f.end;
+      if (!f.m) f.r += 11 * dt;
+      for (j = 0; j < live.length && !gone && f.m && f.vy > 0; j++) {
+        c = live[j];
+        if (f.x < c.x || f.x > c.x + c.w) continue;
+        at = Math.round((f.x - c.x) / COL);
+        surf = c.y - scroll + c.edge[at] - c.h[at];
+        if (y0 > surf + 1 || f.y < surf) continue;
+        if (f.vy > 170 && !f.hop && f.r > 1.2) {     // the heavier ones skip once
+          f.hop = 1; f.y = surf - 1; f.vy *= -.24; f.vx *= .55;
+        } else { heap(c, f.x, f.m, 3); c.stir = clock; gone = true; }
+      }
+      if (gone) { grains[i] = grains[grains.length - 1]; grains.pop(); }
+    }
+  }
+
+  function frame(now) {
+    if (!running) return;
+    raf = requestAnimationFrame(frame);
+    var dt = clamp((now - last) / 1000, 0, .05), i;
+    last = now;
+    live = order.filter(function (c) {
+      var y = c.y - scroll;
+      return c.vis && y > -40 && y < H + 40;
+    });
+    // Whole steps no longer than 1/60 s, so a dropped frame changes nothing.
+    var n = Math.max(1, Math.ceil(dt * 60 - .1));
+    for (i = 0; i < n; i++) tick(dt / n);
+    // Resting snow changes far slower than a frame; moving snow is always redrawn.
+    for (i = 0; i < Math.min(2, live.length); i++) paint(live[turn++ % live.length]);
+    for (i = 0; i < live.length; i++) if (clock - live[i].stir < 1.5) paint(live[i]);
+    count = 0;
+    for (i = 0; i < flakes.length; i++) put(flakes[i], flakes[i].a * flakes[i].dim * skin.a);
+    for (i = 0; i < grains.length; i++) {
+      put(grains[i], grains[i].a * Math.min(1, grains[i].end - grains[i].t));
+    }
+    draw();
+  }
+
+  var api = {
+    size: function (m) {
+      W = m.w; H = m.h;
+      var d = Math.min(m.dpr, 3, Math.sqrt(16e6 / (W * H)));     // native, up to past 4K
+      sky.width = Math.round(W * d);
+      sky.height = Math.round(H * d);
+      grid();
+      populate();
+    },
+    /* Every surface at once. A new one arrives with its canvas attached. */
+    caps: function (m) {
+      var seen = {};
+      m.list.forEach(function (s) {
+        var c = caps.get(s.id);
+        seen[s.id] = 1;
+        if (!c) {
+          c = { cv: s.cv, g: s.cv.getContext("2d"), seed: s.id * 97.3, stir: -9 };
+          caps.set(s.id, c);
+        }
+        fit(c, s);
+      });
+      caps.forEach(function (c, id) { if (!seen[id]) caps.delete(id); });
+      order = Array.from(caps.values());
+    },
+    /* Loose snow moves with the page; flakes by depth, near ones the most. */
+    scroll: function (m) {
+      var d = m.y - scroll;
+      scroll = m.y;
+      grains.forEach(function (p) { p.y -= d; });
+      if (Math.abs(d) > H) return;
+      flakes.forEach(function (f) {
+        f.y -= d * (.25 + f.z * .5);
+        if (f.y < -14) f.y += H + 24; else if (f.y > H + 10) f.y -= H + 22;
+      });
+    },
+    sweep: function (m) {
+      var s = Math.max(m.dt, 4) / 1000, vx = (m.x1 - m.x0) / s, vy = (m.y1 - m.y0) / s;
+      var k = Math.min(1, 1600 / (Math.hypot(vx, vy) || 1));
+      vx *= k; vy *= k;
+      stir(m.x0, m.y0, m.x1, m.y1, vx, vy);
+      live.forEach(function (c) { sweep(c, m, vx, vy); });
+    },
+    skin: function (m) { skin = SKINS[m.name]; caps.forEach(paint); },
+    run: function (m) {
+      if (m.on === running) return;
+      running = m.on;
+      if (running) { last = performance.now(); raf = requestAnimationFrame(frame); }
+      else cancelAnimationFrame(raf);
+    }
+  };
+  glInit();
+  api.skin({ name: opt.skin });
+  api.size(opt);
+  return api;
+}
+
+var SNOW = null, SNOW_ON = false, SNOW_CAPS = new Map(), SNOW_ID = 0, SNOW_RO = null;
+
+/* What the snow lies on, and how deep it may get there. The depths go with the
+   gaps .snowing opens up: 26px above a card, 11px above a rack unit. */
+function snowSurfaces() {
+  var out = [], by = {};
+  ((LAST && LAST.servers) || []).forEach(function (s) { by[s.name] = s; });
+  /* Heat is power drawn against the power limit, the same ratio that colours a
+     rack cell. An idle card still draws about a tenth of its limit, so zero
+     starts there. A server that is not answering is cold. */
+  function heat(names) {
+    var w = 0, lim = 0;
+    names.forEach(function (n) {
+      var s = by[n];
+      if (!s || s.status !== "ok") return;
+      (s.gpus || []).forEach(function (g) {
+        if (g.power != null && g.power_limit) { w += g.power; lim += g.power_limit; }
+      });
+    });
+    return lim ? Math.max(0, Math.min(1, (w / lim - .1) / .8)) : 0;
+  }
+  function add(node, names, max, r) {
+    out.push({ node: node, heat: heat(names), max: max, r: r });
+  }
+  if (TAB === "srv" || TAB === "down") {
+    CARDS.forEach(function (c, n) { add(c.root, [n], 24, 10); });
+  } else if (TAB === "cust") {
+    CCARDS.forEach(function (c, n) { add(c.root, [n], 24, 10); });
+  } else if (TAB === "loc") {
+    ROOMS.forEach(function (r) { add(r.root, r.slots, 24, 10); });
+    UNITS.forEach(function (u, n) { add(u.root, [n], 10, 6); });
+  } else {
+    add($("st-all"), Object.keys(by), 24, 10);
+    ST_NODES.racks.forEach(function (n) { add(n.nums.parentNode, n.names, 24, 10); });
+    ST_NODES.srvs.forEach(function (n) { add(n.nums.parentNode, n.names, 24, 10); });
+  }
+  return out;
+}
+
+/* Measure the surfaces and move their snow with them. Called after a render
+   and from a ResizeObserver, which reports before paint -- so a card that is
+   pushed down takes its snow along in the same frame. */
+function snowLayout() {
+  if (!SNOW || !SNOW_ON) return;
+  // At least 2x: on an ordinary monitor the drifts are supersampled.
+  var dpr = Math.min(3, Math.max(2, window.devicePixelRatio || 1)), sy = window.scrollY;
+  var list = [], moved = [], here = new Set();
+  var boxes = snowSurfaces().map(function (s) {
+    s.box = s.node.getBoundingClientRect();
+    return s;
+  });
+  boxes.forEach(function (s) {
+    var b = s.box, c = SNOW_CAPS.get(s.node);
+    if (!b.width) return;
+    here.add(s.node);
+    var fresh = !c;
+    if (fresh) {
+      c = { id: ++SNOW_ID, cv: document.createElement("canvas") };
+      $("drift").appendChild(c.cv);
+      SNOW_CAPS.set(s.node, c);
+      SNOW_RO.observe(s.node, { box: "border-box" });
+    }
+    var x = b.left + window.scrollX, y = b.top + sy, w = Math.round(b.width);
+    var head = Math.ceil(s.max * 1.3) + 4;             // room for a pushed-up ridge
+    var st = c.cv.style;
+    st.display = "";
+    st.transform = "translate(" + (x - 3) + "px," + (y - head) + "px)";
+    st.width = (w + 6) + "px";
+    st.height = (head + 10) + "px";
+    c.last = { id: c.id, x: x, y: y, w: w, h: b.height, r: s.r, max: s.max, head: head,
+               heat: s.heat, dpr: dpr, vis: true };
+    if (fresh) {
+      c.last.cv = SNOW.adopt(c.cv);
+      moved.push(c.last.cv);
+    }
+  });
+  SNOW_CAPS.forEach(function (c, node) {
+    if (!node.isConnected) {
+      SNOW_RO.unobserve(node); c.cv.remove(); SNOW_CAPS.delete(node);
+      return;
+    }
+    if (!here.has(node)) { c.cv.style.display = "none"; c.last.vis = false; }
+    list.push(c.last);
+  });
+  SNOW.send({ t: "scroll", y: sy });
+  SNOW.send({ t: "caps", list: list }, moved);
+  list.forEach(function (s) { delete s.cv; });       // handed over, once
+}
+
+function snowBoot() {
+  var sky = $("snow");
+  var opt = { t: "init", w: window.innerWidth, h: window.innerHeight,
+              dpr: window.devicePixelRatio || 1,
+              skin: document.documentElement.dataset.theme };
+  try {
+    var url = URL.createObjectURL(new Blob([
+      snowEngine.toString(),
+      "\nvar E;onmessage=function(e){var m=e.data;",
+      "if(m.t==='init')E=snowEngine(m.sky,m);else E[m.t](m);};"
+    ], { type: "text/javascript" }));
+    var wk = new Worker(url);
+    // The transfer cannot be undone, so it comes after everything that can fail.
+    opt.sky = sky.transferControlToOffscreen();
+    wk.postMessage(opt, [opt.sky]);
+    SNOW = {
+      send: function (m, moved) { wk.postMessage(m, moved || []); },
+      adopt: function (cv) { return cv.transferControlToOffscreen(); }
+    };
+  } catch (e) {
+    var E = snowEngine(sky, opt);
+    SNOW = { send: function (m) { E[m.t](m); }, adopt: function (cv) { return cv; } };
+  }
+  SNOW_RO = new ResizeObserver(snowLayout);
+  SNOW_RO.observe(document.body);
+  window.addEventListener("scroll", function () {
+    if (SNOW_ON) SNOW.send({ t: "scroll", y: window.scrollY });
+  }, { passive: true });
+  /* Sweeping. The canvases never take the pointer, so this listens to the page
+     and clicks still reach the cards. Snow behind the sticky header is out of
+     reach, and leaving the window ends the stroke. pointerrawupdate delivers
+     the mouse as it reports instead of holding it for the next frame. */
+  var at = null;
+  window.addEventListener("onpointerrawupdate" in window ? "pointerrawupdate" : "pointermove",
+    function (ev) {
+      if (!SNOW_ON) return;
+      var was = at;
+      at = ev.target.closest && ev.target.closest("header") ? null
+         : { x: ev.clientX, y: ev.clientY, t: ev.timeStamp };
+      if (!was || !at || at.t - was.t > 250) return;
+      SNOW.send({ t: "sweep", x0: was.x, y0: was.y, x1: at.x, y1: at.y, dt: at.t - was.t });
+    }, { passive: true });
+  ["pointerdown", "pointercancel"].forEach(function (n) {
+    window.addEventListener(n, function () { at = null; }, { passive: true });
+  });
+  document.documentElement.addEventListener("pointerleave", function () { at = null; });
+  window.addEventListener("resize", function () {
+    SNOW.send({ t: "size", w: window.innerWidth, h: window.innerHeight,
+                dpr: window.devicePixelRatio || 1 });
+    snowLayout();
+  });
+}
+
+function setSnow(on, persist) {
+  if (on && !SNOW && !(window.ResizeObserver
+                       && document.createElement("canvas").getContext("webgl2"))) on = false;
+  SNOW_ON = on;
+  $("flake").setAttribute("aria-pressed", String(on));
+  document.body.classList.toggle("snowing", on);
+  $("snow").classList.toggle("hide", !on);
+  $("drift").classList.toggle("hide", !on);
+  if (on && !SNOW) snowBoot();
+  if (SNOW) SNOW.send({ t: "run", on: on && !document.hidden });
+  snowLayout();
+  if (persist) { try { localStorage.setItem("hilgpu.snow", on ? "on" : "off"); } catch (e) {} }
+}
+$("flake").addEventListener("click", function () { setSnow(!SNOW_ON, true); });
 
 /* ---------------- statistics view ----------------
    Fed by stats.json, which the collector republishes once a minute from its
@@ -1804,6 +2480,13 @@ setTheme(savedTheme, false);
   x.setAttribute("aria-pressed", String(x.dataset.m === ST_METRIC));
 });
 setTab(savedTab);
+/* On by itself from December to February, unless the system asks for less
+   motion; the button overrides both and is remembered. */
+var savedSnow = null;
+try { savedSnow = localStorage.getItem("hilgpu.snow"); } catch (e) {}
+setSnow(savedSnow ? savedSnow === "on"
+  : [11, 0, 1].indexOf(new Date().getMonth()) >= 0
+    && !window.matchMedia("(prefers-reduced-motion: reduce)").matches, false);
 startTimer();
 loadSummary();
 
@@ -1823,6 +2506,7 @@ window.addEventListener("resize", function () {
 });
 
 document.addEventListener("visibilitychange", function () {
+  if (SNOW) SNOW.send({ t: "run", on: SNOW_ON && !document.hidden });
   if (document.hidden) {
     clearInterval(TIMER); clearInterval(ST_TIMER); clearInterval(AI_TIMER);
   }
