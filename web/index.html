@@ -1476,7 +1476,7 @@ function setTheme(t, persist) {
   btn.setAttribute("aria-pressed", String(dark));
   var meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", dark ? "#282828" : "#fbf1c7");
-  if (SNOW) SNOW.send({ t: "skin", name: dark ? "dark" : "light" });
+  if (SNOW) SNOW.skin({ name: dark ? "dark" : "light" });
   if (persist) { try { localStorage.setItem("hilgpu.theme", dark ? "dark" : "light"); } catch (e) {} }
 }
 $("theme").addEventListener("click", function () {
@@ -1494,13 +1494,11 @@ $("theme").addEventListener("click", function () {
      #drift  one small canvas per card, positioned in document space. These
              scroll natively with the page, so settled snow cannot lag behind
              the card it is lying on.
-   Every canvas is handed to a worker, which owns the simulation and the
-   drawing. The page repaints on each poll and types the briefing on a 22 ms
-   interval; snow sharing that thread would hitch every time. */
-
-/* The engine. One self-contained function on purpose: its source is what the
-   worker is built from, and the same function runs inline in a browser without
-   OffscreenCanvas. It must not refer to anything outside itself. */
+   This runs on the page's own thread. A worker would be the usual home for it,
+   but the site is served with script-src 'unsafe-inline' and nothing else, which
+   refuses every worker, and that header is worth more than this is. At one to
+   two milliseconds a frame there is room, and the pointer reaches the snow
+   without crossing threads. */
 function snowEngine(sky, opt) {
   var W = 1, H = 1, scroll = 0, running = false, raf = 0, last = 0, clock = 40;
   var flakes = [], grains = [], caps = new Map(), order = [], live = [], turn = 0, skin;
@@ -1931,7 +1929,7 @@ function snowEngine(sky, opt) {
       grid();
       populate();
     },
-    /* Every surface at once. A new one arrives with its canvas attached. */
+    /* Every surface at once, each with the canvas its snow is drawn on. */
     caps: function (m) {
       var seen = {};
       m.list.forEach(function (s) {
@@ -2024,7 +2022,7 @@ function snowLayout() {
   if (!SNOW || !SNOW_ON) return;
   // At least 2x: on an ordinary monitor the drifts are supersampled.
   var dpr = Math.min(3, Math.max(2, window.devicePixelRatio || 1)), sy = window.scrollY;
-  var list = [], moved = [], here = new Set();
+  var list = [], here = new Set();
   var boxes = snowSurfaces().map(function (s) {
     s.box = s.node.getBoundingClientRect();
     return s;
@@ -2033,8 +2031,7 @@ function snowLayout() {
     var b = s.box, c = SNOW_CAPS.get(s.node);
     if (!b.width) return;
     here.add(s.node);
-    var fresh = !c;
-    if (fresh) {
+    if (!c) {
       c = { id: ++SNOW_ID, cv: document.createElement("canvas") };
       $("drift").appendChild(c.cv);
       SNOW_CAPS.set(s.node, c);
@@ -2047,12 +2044,8 @@ function snowLayout() {
     st.transform = "translate(" + (x - 3) + "px," + (y - head) + "px)";
     st.width = (w + 6) + "px";
     st.height = (head + 10) + "px";
-    c.last = { id: c.id, x: x, y: y, w: w, h: b.height, r: s.r, max: s.max, head: head,
+    c.last = { id: c.id, cv: c.cv, x: x, y: y, w: w, h: b.height, r: s.r, max: s.max, head: head,
                heat: s.heat, dpr: dpr, vis: true };
-    if (fresh) {
-      c.last.cv = SNOW.adopt(c.cv);
-      moved.push(c.last.cv);
-    }
   });
   SNOW_CAPS.forEach(function (c, node) {
     if (!node.isConnected) {
@@ -2062,38 +2055,19 @@ function snowLayout() {
     if (!here.has(node)) { c.cv.style.display = "none"; c.last.vis = false; }
     list.push(c.last);
   });
-  SNOW.send({ t: "scroll", y: sy });
-  SNOW.send({ t: "caps", list: list }, moved);
-  list.forEach(function (s) { delete s.cv; });       // handed over, once
+  SNOW.scroll({ y: sy });
+  SNOW.caps({ list: list });
 }
 
 function snowBoot() {
-  var sky = $("snow");
-  var opt = { t: "init", w: window.innerWidth, h: window.innerHeight,
-              dpr: window.devicePixelRatio || 1,
-              skin: document.documentElement.dataset.theme };
-  try {
-    var url = URL.createObjectURL(new Blob([
-      snowEngine.toString(),
-      "\nvar E;onmessage=function(e){var m=e.data;",
-      "if(m.t==='init')E=snowEngine(m.sky,m);else E[m.t](m);};"
-    ], { type: "text/javascript" }));
-    var wk = new Worker(url);
-    // The transfer cannot be undone, so it comes after everything that can fail.
-    opt.sky = sky.transferControlToOffscreen();
-    wk.postMessage(opt, [opt.sky]);
-    SNOW = {
-      send: function (m, moved) { wk.postMessage(m, moved || []); },
-      adopt: function (cv) { return cv.transferControlToOffscreen(); }
-    };
-  } catch (e) {
-    var E = snowEngine(sky, opt);
-    SNOW = { send: function (m) { E[m.t](m); }, adopt: function (cv) { return cv; } };
-  }
+  SNOW = snowEngine($("snow"), {
+    w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1,
+    skin: document.documentElement.dataset.theme
+  });
   SNOW_RO = new ResizeObserver(snowLayout);
   SNOW_RO.observe(document.body);
   window.addEventListener("scroll", function () {
-    if (SNOW_ON) SNOW.send({ t: "scroll", y: window.scrollY });
+    if (SNOW_ON) SNOW.scroll({ y: window.scrollY });
   }, { passive: true });
   /* Sweeping. The canvases never take the pointer, so this listens to the page
      and clicks still reach the cards. Snow behind the sticky header is out of
@@ -2107,29 +2081,28 @@ function snowBoot() {
       at = ev.target.closest && ev.target.closest("header") ? null
          : { x: ev.clientX, y: ev.clientY, t: ev.timeStamp };
       if (!was || !at || at.t - was.t > 250) return;
-      SNOW.send({ t: "sweep", x0: was.x, y0: was.y, x1: at.x, y1: at.y, dt: at.t - was.t });
+      SNOW.sweep({ x0: was.x, y0: was.y, x1: at.x, y1: at.y, dt: at.t - was.t });
     }, { passive: true });
   ["pointerdown", "pointercancel"].forEach(function (n) {
     window.addEventListener(n, function () { at = null; }, { passive: true });
   });
   document.documentElement.addEventListener("pointerleave", function () { at = null; });
   window.addEventListener("resize", function () {
-    SNOW.send({ t: "size", w: window.innerWidth, h: window.innerHeight,
+    SNOW.size({ w: window.innerWidth, h: window.innerHeight,
                 dpr: window.devicePixelRatio || 1 });
     snowLayout();
   });
 }
 
 function setSnow(on, persist) {
-  if (on && !SNOW && !(window.ResizeObserver
-                       && document.createElement("canvas").getContext("webgl2"))) on = false;
+  // No WebGL2 here means no snow, never no dashboard.
+  if (on && !SNOW) { try { snowBoot(); } catch (e) { SNOW = null; on = false; } }
   SNOW_ON = on;
   $("flake").setAttribute("aria-pressed", String(on));
   document.body.classList.toggle("snowing", on);
   $("snow").classList.toggle("hide", !on);
   $("drift").classList.toggle("hide", !on);
-  if (on && !SNOW) snowBoot();
-  if (SNOW) SNOW.send({ t: "run", on: on && !document.hidden });
+  if (SNOW) SNOW.run({ on: on && !document.hidden });
   snowLayout();
   if (persist) { try { localStorage.setItem("hilgpu.snow", on ? "on" : "off"); } catch (e) {} }
 }
@@ -2506,7 +2479,7 @@ window.addEventListener("resize", function () {
 });
 
 document.addEventListener("visibilitychange", function () {
-  if (SNOW) SNOW.send({ t: "run", on: SNOW_ON && !document.hidden });
+  if (SNOW) SNOW.run({ on: SNOW_ON && !document.hidden });
   if (document.hidden) {
     clearInterval(TIMER); clearInterval(ST_TIMER); clearInterval(AI_TIMER);
   }
