@@ -104,41 +104,42 @@
   /* The four stat boxes used to live here. They spent a band of the fold on
      four numbers the briefing now states in a sentence. */
 
-  /* one-touch jump bar */
-  .jump { display: flex; gap: 4px; margin-top: 8px; overflow-x: auto;
+  /* Rack power strip. It replaced a jump bar of one chip per server, which
+     cost the same band of the fold to say what each box was doing and grew
+     with the fleet. A room's draw is the number a rack is actually budgeted
+     on, and there are five rooms, not eighteen servers. Tapping one opens
+     the rack view at that room. */
+  .rbar { display: flex; gap: 4px; margin-top: 8px; overflow-x: auto;
           scrollbar-width: none; -webkit-overflow-scrolling: touch;
           scroll-snap-type: x proximity; }
-  .jump::-webkit-scrollbar { display: none; }
-  .jb { flex: none; font: inherit; scroll-snap-align: start;
+  .rbar::-webkit-scrollbar { display: none; }
+  .rb { flex: none; font: inherit; scroll-snap-align: start;
         display: grid; gap: 2px; justify-items: center;
-        padding: 4px 8px 5px; min-width: 52px; border-radius: 8px;
+        padding: 4px 10px 5px; border-radius: 8px;
         border: 1px solid var(--bg3); background: var(--bg0h); color: var(--fg2);
         cursor: pointer; -webkit-tap-highlight-color: transparent; }
-  .jb:active { background: var(--bg1); }
-  .jb b { font-size: 11.5px; font-weight: 700; letter-spacing: -.02em; line-height: 1.1; }
-  .jb i { font-style: normal; font-size: 9.5px; color: var(--fg4); line-height: 1; }
-  /* Availability at a glance, same thresholds as everywhere else. */
-  .jb[data-a="free"] { border-color: var(--green-b); }
-  .jb[data-a="free"] i { color: var(--green); font-weight: 700; }
-  .jb[data-a="full"] { border-color: var(--orange-b); background: var(--busy-bg); }
-  .jb[data-a="full"] i { color: var(--orange); font-weight: 700; }
-  .jb[data-a="down"] { border-style: dashed; background: var(--bg1); }
-  .jb[data-a="wait"] { border-style: dotted; }
-  .jb[data-a="wait"] b, .jb[data-a="wait"] i { color: var(--fg4); }
-  .jb[data-a="down"] b, .jb[data-a="down"] i { color: var(--fg4); }
-  /* Sticky header would otherwise cover the card we just jumped to. Its
+  .rb:active { background: var(--bg1); }
+  .rb b { font-size: 11.5px; font-weight: 700; letter-spacing: -.02em; line-height: 1.1;
+          white-space: nowrap; }
+  /* Tabular figures: the draw is redrawn every five seconds and proportional
+     digits make the whole strip twitch sideways as it changes. */
+  .rb i { font-style: normal; font-size: 9.5px; line-height: 1; font-weight: 700;
+          color: var(--orange); font-variant-numeric: tabular-nums; }
+  .rb[data-a="off"] { border-style: dashed; background: var(--bg1); }
+  .rb[data-a="off"] b, .rb[data-a="off"] i { color: var(--fg4); font-weight: 700; }
+  /* The sticky header would otherwise cover the room we just opened. Its
      height is not a constant -- the briefing line inside it wraps to two or
      three lines on a narrow screen -- so it is measured and published as --hh
      rather than guessed at. The fallback only applies before the first
      measurement. */
-  .card, .sbox { scroll-margin-top: calc(var(--hh, 200px) + 10px); }
-  .card.flash, .sbox.flash { animation: fl 1.1s ease-out; }
+  .room { scroll-margin-top: calc(var(--hh, 200px) + 10px); }
+  .room.flash { animation: fl 1.1s ease-out; }
   @keyframes fl {
     0%, 30% { box-shadow: 0 0 0 3px var(--blue-b), var(--shadow); }
     100%    { box-shadow: 0 0 0 0 rgba(69,133,136,0), var(--shadow); }
   }
   @media (prefers-reduced-motion: reduce) {
-    .card.flash, .sbox.flash { animation: none; }
+    .room.flash { animation: none; }
   }
 
   .tabs { display: flex; gap: 4px; margin-top: 9px; }
@@ -433,8 +434,8 @@
         id="ai-text"></span></span>
     </div>
 
-    <!-- One-touch jump: tap a server to bring its card into view, no scrolling. -->
-    <div class="jump" id="jump" aria-label="서버로 이동"></div>
+    <!-- Draw per room, and a way into the rack view. -->
+    <div class="rbar" id="rbar" aria-label="랙별 소비 전력"></div>
     <div class="tabs" role="tablist">
       <button class="tab" role="tab" data-tab="srv" aria-selected="true">서버</button>
       <button class="tab" role="tab" data-tab="loc" aria-selected="false">랙</button>
@@ -879,8 +880,9 @@ function buildRooms(racks) {
     svg.appendChild(area); svg.appendChild(line);
     sw.appendChild(svg);
     var rp = el("i", null, sw), rn = el("b", null, sw);
-    ROOMS.push({ slots: rk.slots || [], wrap: sw, svg: svg,
-                 line: line, area: area, now: rn, peak: rp });
+    ROOMS.push({ room: rk.room, root: room, slots: rk.slots || [],
+                 wrap: sw, svg: svg, line: line, area: area,
+                 now: rn, peak: rp });
 
     var rack = el("div", "rack", room);
     (rk.slots || []).forEach(function (slot) {
@@ -1024,58 +1026,61 @@ function watchHeaderHeight() {
   else window.addEventListener("resize", apply);
 }
 
-/* ---------------- one-touch jump bar ---------------- */
-var JUMP = new Map();
+/* ---------------- rack power strip ---------------- */
+var RBAR = new Map();
 
-function updateJump(servers) {
-  var host = $("jump");
-  servers.forEach(function (s) {
-    var j = JUMP.get(s.name);
-    if (!j) {
-      var b = el("button", "jb", host);
+/* A room's draw, in watts, with the thousands separated -- these are four
+   digits most of the time and 6448 is harder to read at 9.5px than 6,448. */
+function fmtWatt(w) {
+  return Math.round(w).toString().replace(/\B(?=(\d{3})+$)/g, ",") + " W";
+}
+
+function updateRackBar(servers, racks) {
+  var host = $("rbar"), by = new Map();
+  servers.forEach(function (s) { by.set(s.name, s); });
+  racks.forEach(function (rk) {
+    var r = RBAR.get(rk.room);
+    if (!r) {
+      var b = el("button", "rb", host);
       b.type = "button";
-      b.dataset.go = s.name;
-      j = { root: b, name: el("b", null, b), sub: el("i", null, b) };
-      setText(j.name, s.name);
-      JUMP.set(s.name, j);
+      b.dataset.room = rk.room;
+      r = { root: b, name: el("b", null, b), sub: el("i", null, b) };
+      setText(r.name, rk.room);
+      RBAR.set(rk.room, r);
     }
-    var up = s.status === "ok", gpus = s.gpus || [];
-    var busy = up ? gpus.filter(isBusy).length : 0;
-    setAttr(j.root, "a", s.status === "pending" ? "wait" : !up ? "down"
-      : busy < gpus.length ? "free" : "full");
-    setText(j.sub, !up ? (s.status === "pending" ? "·" : "—")
-      : busy + "/" + gpus.length);
-    var t = s.name + (up ? " · " + busy + "/" + gpus.length + " 사용중" : " · 응답 없음");
-    if (j.root.title !== t) j.root.title = t;
+    // Only boxes that answered contribute. A rack whose slots are empty
+    // strings or retired names ("(폐서버)") simply has nothing to add.
+    var w = 0, up = 0, known = false;
+    (rk.slots || []).forEach(function (n) {
+      var s = by.get(n);
+      if (!s || s.status !== "ok") return;
+      up++;
+      if (s.watts != null) { w += s.watts; known = true; }
+    });
+    setAttr(r.root, "a", up ? "on" : "off");
+    setText(r.sub, !up ? "응답 없음" : known ? fmtWatt(w) : "– W");
+    var t = rk.room + (up ? " · " + up + "대 응답" + (known ? " · " + fmtWatt(w) : "")
+                          : " · 응답 없음");
+    if (r.root.title !== t) r.root.title = t;
   });
 }
 
-function jumpTo(name) {
-  // In the statistics view the jump bar targets that view's own cards, so the
-  // tab does not change under the reader.
-  if (TAB === "stat") {
-    var box = document.getElementById("st-card-" + name);
-    if (!box) return;
-    box.scrollIntoView({ behavior: "smooth", block: "start" });
-    box.classList.remove("flash");
-    void box.offsetWidth;               // restart the animation
-    box.classList.add("flash");
-    return;
-  }
-  // The cards only exist in the server view, so switch there first.
-  if (TAB !== "srv") setTab("srv");
-  if (TAB === "down") setTab("srv");
-  var c = CARDS.get(name);
-  if (!c) return;
-  c.root.scrollIntoView({ behavior: "smooth", block: "start" });
-  c.root.classList.remove("flash");
-  void c.root.offsetWidth;              // restart the animation
-  c.root.classList.add("flash");
+/* Open the rack view at one room. The cards only exist in that view, so the
+   tab has to change first -- and it is the whole point of the tap. */
+function showRoom(room) {
+  if (TAB !== "loc") setTab("loc");
+  var box = null;
+  ROOMS.forEach(function (r) { if (r.room === room) box = r.root; });
+  if (!box) return;
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+  box.classList.remove("flash");
+  void box.offsetWidth;                 // restart the animation
+  box.classList.add("flash");
 }
 
-$("jump").addEventListener("click", function (ev) {
-  var b = ev.target.closest("button[data-go]");
-  if (b) jumpTo(b.dataset.go);
+$("rbar").addEventListener("click", function (ev) {
+  var b = ev.target.closest("button[data-room]");
+  if (b) showRoom(b.dataset.room);
 });
 
 /* ---------------- custom rack ----------------
@@ -1269,7 +1274,7 @@ function render() {
     : "수집 중…");
 
   $("boot").classList.add("hide");
-  updateJump(servers);
+  updateRackBar(servers, d.racks || []);
 
   // The down tab only exists while something is actually down.
   // pending is "not yet polled", not a fault.
@@ -1791,7 +1796,6 @@ try {
   // Dark is the default; only an explicit saved "light" overrides it.
   savedTheme = localStorage.getItem("hilgpu.theme") === "light" ? "light" : "dark";
 } catch (e) {}
-watchHeaderHeight();
 setTheme(savedTheme, false);
 [].forEach.call(document.querySelectorAll("#st-range .seg"), function (x) {
   x.setAttribute("aria-pressed", String(x.dataset.r === ST_RANGE));
@@ -1828,6 +1832,7 @@ document.addEventListener("visibilitychange", function () {
   // out of date, and it is the timestamp the reader looks at first.
   else { poll(); loadSummary(); startTimer(); }   // no background battery drain
 });
+watchHeaderHeight();
 poll();
 </script>
 </body>
